@@ -137,6 +137,7 @@ svg{display:block;width:100%;height:auto}
         <div class="row">
           <button id="sStart" class="primary">Start measuring</button>
           <button id="sDemo">Demo with a synthetic piano</button>
+          <button id="sRedo" hidden>Re-measure skipped keys</button>
         </div>
         <p id="sIdleMsg" class="status" role="status"></p>
       </div>
@@ -146,7 +147,7 @@ svg{display:block;width:100%;height:auto}
         <div class="level" aria-hidden="true"><span id="sLevel"></span></div>
         <div class="bar" aria-hidden="true"><span id="sBar"></span></div>
         <p id="sLast" class="status"></p>
-        <div class="row"><button id="sSkip">Skip this key</button><button id="sStop">Stop</button></div>
+        <div class="row"><button id="sSkip">Skip this key</button><button id="sAccept" hidden>Use this reading anyway</button><button id="sStop">Stop</button></div>
       </div>
       <div id="kbM" class="kb" aria-label="Keyboard showing which keys are measured"></div>
       <p id="mCount" class="muted" style="font-size:13px"></p>
@@ -278,6 +279,13 @@ function powerSpectrum(samples,N){
   return p;
 }
 const toDb=x=>10*Math.log10(x+1e-30);
+// Loudness two ways: raw, and high-passed so that quiet treble notes still register.
+function levels(buf,from){
+  let a=0,b=0,prev=from>0?buf[from-1]:0;
+  for(let i=from;i<buf.length;i++){const x=buf[i]; a+=x*x; const d=x-0.97*prev; b+=d*d; prev=x;}
+  const n=Math.max(1,buf.length-from);
+  return {raw:Math.sqrt(a/n),hp:Math.sqrt(b/n)};
+}
 function interpBin(p,k,binHz){
   const a=Math.log(p[k-1]+1e-30), b=Math.log(p[k]+1e-30), c=Math.log(p[k+1]+1e-30);
   let d=0.5*(a-c)/(a-2*b+c); if(!isFinite(d)) d=0; d=Math.max(-0.5,Math.min(0.5,d));
@@ -340,11 +348,12 @@ function analyseNote(p,binHz,m,A4,Bprior){
     const pk=peakIn(p,binHz,pred*Math.pow(2,-w/1200),pred*Math.pow(2,w/1200));
     if(!pk) continue;
     const snr=pk.db-noiseDb(p,pk.k,200);
-    if(snr<14) continue;
+    if(snr<(pred>1500?10:14)) continue;
     found.push({n,f:pk.f,snr});
     if(found.length>=4){const ft=fitInharm(found); if(ft&&ft.B>0&&ft.B<0.1) Bg=ft.B;}
   }
   const need=f0e>1500?3:4;
+  if(found.length&&found[0].n>(f0e<100?6:3)&&!(f0e>2500)) return {ok:false,msg:'the low partials were missing, so this may not be the key you asked for',pts:found};
   if(f0e>2500&&found.length>=1&&found[0].n===1&&found.length<need){
     const F=found[0].f;
     return {ok:true,noB:true,f0:F,F,B:Bprior,pts:found.map(q=>({n:q.n,f:q.f,res:0})),rmse:0};
@@ -487,7 +496,7 @@ function detectLive(p,binHz,T,Bt){
     const pk=peakIn(p,binHz,pred*Math.pow(2,-w/1200),pred*Math.pow(2,w/1200));
     if(!pk) continue;
     const snr=pk.db-noiseDb(p,pk.k,120);
-    if(snr<15) continue;
+    if(snr<(pred>1500?9:15)) continue;
     ests.push({n,c:1200*Math.log2(pk.f/pred),snr});
   }
   if(!ests.length) return null;
@@ -504,23 +513,29 @@ function detectKey(p,binHz,CV){
   for(let k=Math.max(2,Math.floor(30/binHz));k<=kmax;k++){
     if(p[k]>p[k-1]&&p[k]>=p[k+1]){
       const db=toDb(p[k]);
-      if(db-nzAt(k)>=18) cand.push({k,db});
+      if(db-nzAt(k)>=(k*binHz>1500?11:18)) cand.push({k,db});
     }
   }
   cand.sort((a,b)=>b.db-a.db);
-  const peaks=cand.slice(0,8).map(q=>({f:interpBin(p,q.k,binHz),db:q.db}));
-  if(peaks.length<2) return null;
+  const peaks=cand.slice(0,16).map(q=>({f:interpBin(p,q.k,binHz),db:q.db}));
+  if(peaks.length<1||(peaks.length<2&&peaks[0].f<2000)) return null;
+  const sc=new Float64Array(109).fill(-1e9);
   let best=-1,bs=-1e9,bh=0;
   for(let m=21;m<=108;m++){
     const T=CV.freq[m], B=CV.Bf(m);
     let score=0,hit=0;
-    for(let n=1;n<=8;n++){
+    // Every key is judged over about the same band of frequencies (up to ~1.1 kHz for bass keys),
+    // so a key an octave up cannot win just because it has fewer partials to miss.
+    const nmax=T<137?Math.min(16,Math.floor(1100/T)):8;
+    for(let n=1;n<=nmax;n++){
       const pred=pfreqF(T,n,B); if(pred>(T>1500?9000:6000)) break;
-      const w=45+433*n*n*B*0.3;
+      const w=Math.min(45+433*n*n*B*0.3,0.3*1200*Math.log2(1+1/n));
       const pk=peakIn(p,binHz,pred*Math.pow(2,-w/1200),pred*Math.pow(2,w/1200));
       const snr=pk?pk.db-nzAt(pk.k):-99;
-      if(snr>=12){score+=Math.min(snr,40)*(n<=4?1:0.6);hit++;}
-      else if(n<=6) score-=15;
+      if(snr>=(pred>1500?9:12)){score+=Math.min(snr,40)*(n<=4?1:0.6)+(n===1&&T>=1000?12:0);hit++;}
+      // Bass fundamentals are often too weak for a phone microphone, so missing partials below 100 Hz cost little.
+      else if(T<137) score-=pred<100?1:(n<=6?8:4);
+      else if(n<=6) score-=pred>6000?3:(n===1&&T>=260?40:15);
     }
     if(hit<(T>2000?1:T>1000?2:3)) continue;
     let un=0;
@@ -533,9 +548,58 @@ function detectKey(p,binHz,CV){
       if(!ex) un++;
     }
     score-=12*un;
+    sc[m]=score;
     if(score>bs){bs=score;best=m;bh=hit;}
   }
-  return best<0?null:{m:best,score:bs,hits:bh};
+  return best<0?null:{m:best,score:bs,hits:bh,sc};
+}
+// Strong peaks that the measured string cannot explain: a sign that another key is sounding too.
+function foreignPeaks(P,binHz,r){
+  const nz=noiseBlocks(P), nzAt=k=>nz[Math.min(nz.length-1,k>>6)];
+  const kmax=Math.min(P.length-2,Math.floor(9000/binHz)), cand=[];
+  for(let k=Math.max(2,Math.floor(30/binHz));k<=kmax;k++){
+    if(P[k]>P[k-1]&&P[k]>=P[k+1]){const db=toDb(P[k]); if(db-nzAt(k)>=18) cand.push({k,db});}
+  }
+  cand.sort((a,b)=>b.db-a.db);
+  const top=cand.slice(0,12); if(!top.length) return 0;
+  let cnt=0;
+  for(const q of top){
+    if(q.db<top[0].db-15) continue;
+    const f=interpBin(P,q.k,binHz); let ex=false;
+    for(let n=1;n<=80&&!ex;n++){
+      const pr=pfreq(r.f0,n,r.B); if(pr>f*1.1) break;
+      if(Math.abs(1200*Math.log2(f/pr))<45) ex=true;
+    }
+    if(!ex) cnt++;
+  }
+  return cnt;
+}
+// Reasons to reject a reading of key m, or null if it looks right.
+function checkMeasure(m,r,P,binHz,A4,Bexp,CVet,x){
+  const dc=1200*Math.log2(r.F/etF(m,A4));
+  const d=detectKey(P,binHz,CVet);
+  if(d&&d.m!==m&&d.sc[m]>-1e8&&d.sc[m]<d.score-20&&!(m<45&&(d.m-m)%12===0)) return 'It sounded like '+midiName(d.m)+', not '+midiName(m)+'.';
+  if(Math.abs(dc)>70) return 'The pitch was '+Math.abs(dc).toFixed(0)+' cents '+(dc<0?'flat':'sharp')+' of '+midiName(m)+'. Check that you pressed the right key.';
+  if(x.steadyDc!=null&&x.steadyDc>8) return 'The pitch moved while you held the key, so more than one key may have sounded.';
+  if(!r.noB&&foreignPeaks(P,binHz,r)>=2) return 'More than one key seems to be sounding. Play only this key and keep the others still.';
+  if(!x.sustained) return 'The key was let go too early. Hold it until the bar fills.';
+  if(!r.noB){
+    if(r.rmse>3) return 'The partials did not line up, so the reading is unreliable.';
+    const ratio=r.B/Bexp.B;
+    if(ratio>Bexp.f||ratio<1/Bexp.f) return 'The string stiffness looked wrong for this key.';
+  }
+  return null;
+}
+// Keys whose inharmonicity sits far from their neighbours.
+function outlierKeys(meas,list){
+  const ks=Object.keys(meas).map(Number).sort((a,b)=>a-b), res=k=>Math.log(meas[k].B)-lerp(KNOTS,k), out=[];
+  for(const k of list){
+    if(!meas[k]) continue;
+    const nb=ks.filter(j=>j!==k&&Math.abs(j-k)<=5).map(res).sort((a,b)=>a-b);
+    if(nb.length<4) continue;
+    if(Math.abs(res(k)-nb[nb.length>>1])>Math.log(2.8)) out.push(k);
+  }
+  return out;
 }
 //</core>
 
@@ -546,7 +610,7 @@ const fmtC=c=>(c<0?'−':'+')+Math.abs(c).toFixed(1);
 const S={A4:440,style:'balanced',temp:'equal',meas:{},m:69,ih:null,lock:null,sp:'all',tp:'3',demo:false,_real:null};
 let CURVE=null, LAST=null, ac=null, stream=null, analyser=null, busy=false;
 const TB=new Float32Array(32768);
-const SEQ={running:false,cancel:false,skip:false,thr:0.01,list:[],i:0};
+const SEQ={running:false,cancel:false,skip:false,accept:false,pend:null,skipped:[],thr:0.01,thrHp:0.002,list:[],i:0};
 const TD={pend:null,cnt:0,shown:null,seen:0,ok:{}};
 let tuneTimer=null, hist=[], toneUntil=0, demoTimer=null;
 
@@ -624,11 +688,13 @@ function micMsg(e){
     ? 'Microphone access is not available here. Open the standalone file in your browser, or try the synthetic demo.'
     : 'Could not start the microphone: '+((e&&e.message)||'unknown error');
 }
-function curRms(){
+function curLvl(){
   analyser.getFloatTimeDomainData(TB);
-  let s=0; for(let i=TB.length-4096;i<TB.length;i++) s+=TB[i]*TB[i];
-  return Math.sqrt(s/4096);
+  return levels(TB,TB.length-4096);
 }
+const lvlShow=l=>Math.max(l.raw,l.hp*2.5);
+const isLoud=l=>l.raw>SEQ.thr||l.hp>SEQ.thrHp;
+const isQuiet=l=>l.raw<SEQ.thr*0.7&&l.hp<SEQ.thrHp*0.7;
 
 /* ---------- curve ---------- */
 function recalc(){
@@ -853,7 +919,11 @@ function seqShow(){
 }
 function setPrompt(t){ $('sPrompt').textContent=t; }
 function lvl(r){ $('sLevel').style.width=Math.min(100,r*700)+'%'; }
-function pickFrames(frames,max){
+function pickFrames(frames,max,high){
+  if(high){
+    const byHp=frames.slice().sort((a,b)=>b.hp-a.hp), early=byHp.filter(f=>f.t>=100).slice(0,3);
+    return early.length?early:byHp.slice(0,3);
+  }
   let pool=frames.filter(f=>f.t>=800&&f.rms>0.05*max).slice(0,3);
   if(!pool.length){
     const later=frames.filter(f=>f.t>=350), src=later.length?later:frames;
@@ -869,81 +939,132 @@ async function measureKey(m){
   while(true){
     if(SEQ.cancel) return 'cancel';
     if(SEQ.skip){SEQ.skip=false; return 'skip';}
+    if(SEQ.accept){SEQ.accept=false; return 'accept';}
     await sleep(90); if(!analyser) return 'cancel';
-    const r=curRms(); lvl(r);
-    if(r<SEQ.thr*0.7){ if(!quiet) quiet=performance.now(); if(performance.now()-quiet>300) break; } else quiet=0;
+    const r=curLvl(); lvl(lvlShow(r));
+    if(isQuiet(r)){ if(!quiet) quiet=performance.now(); if(performance.now()-quiet>300) break; } else quiet=0;
     if(performance.now()-t0>4000) break;
   }
   setPrompt('Play '+name);
   while(true){
     if(SEQ.cancel) return 'cancel';
     if(SEQ.skip){SEQ.skip=false; return 'skip';}
+    if(SEQ.accept){SEQ.accept=false; return 'accept';}
     await sleep(70); if(!analyser) return 'cancel';
-    const r=curRms(); lvl(r);
-    if(r>SEQ.thr) break;
+    const r=curLvl(); lvl(lvlShow(r));
+    if(isLoud(r)) break;
   }
-  const frames=[], c0=performance.now(); let max=0;
+  const frames=[], c0=performance.now(); let max=0, maxHp=0;
   while(performance.now()-c0<tcap){
     if(SEQ.cancel) return 'cancel';
     await sleep(140); if(!analyser) return 'cancel';
     analyser.getFloatTimeDomainData(TB);
-    let s=0; for(let i=TB.length-4096;i<TB.length;i++) s+=TB[i]*TB[i];
-    const rms=Math.sqrt(s/4096), t=performance.now()-c0;
-    frames.push({t,buf:new Float32Array(TB),rms}); if(rms>max) max=rms;
-    lvl(rms); $('sBar').style.width=Math.min(100,t/tcap*100)+'%';
+    const lv=levels(TB,TB.length-4096), rms=lv.raw, t=performance.now()-c0;
+    frames.push({t,buf:new Float32Array(TB),rms,hp:lv.hp}); if(rms>max) max=rms; if(lv.hp>maxHp) maxHp=lv.hp;
+    lvl(lvlShow(lv)); $('sBar').style.width=Math.min(100,t/tcap*100)+'%';
     setPrompt('Hold '+name+' for '+Math.max(0,Math.ceil((tcap-t)/1000))+' s');
   }
   setPrompt('Reading '+name+'…'); $('sBar').style.width='100%';
   await sleep(20);
-  if(max<SEQ.thr) return {ok:false,msg:'the sound was too quiet'};
-  const sr=ac.sampleRate, N=65536, P=new Float64Array(N>>1);
-  for(const f of pickFrames(frames,max)){const q=powerSpectrum(f.buf,N); for(let k=0;k<P.length;k++) P[k]+=q[k];}
-  return analyseNote(P,sr/N,m,S.A4,makeModel(S.meas)(m));
+  if(max<SEQ.thr&&maxHp<SEQ.thrHp) return {ok:false,msg:'the sound was too quiet'};
+  const sr=ac.sampleRate, N=65536, high=m>=96;
+  const spec=fr=>{const Q=new Float64Array(N>>1); for(const f of fr){const q=powerSpectrum(f.buf,N); for(let k=0;k<Q.length;k++) Q[k]+=q[k];} return Q;};
+  const prior=makeModel(S.meas)(m), P=spec(pickFrames(frames,max,high));
+  const r=analyseNote(P,sr/N,m,S.A4,prior);
+  if(!r.ok) return r;
+  // Is the pitch steady between the first and second half of the hold?
+  let steadyDc=null;
+  if(!high){
+    const splitT=tcap*0.5, ok5=f=>f.rms>0.05*max;
+    const A=frames.filter(f=>f.t>=250&&f.t<splitT&&ok5(f)).slice(0,3), Bg=frames.filter(f=>f.t>=splitT&&ok5(f)).slice(0,3);
+    if(A.length&&Bg.length){
+      const ra=analyseNote(spec(A),sr/N,m,S.A4,prior), rb=analyseNote(spec(Bg),sr/N,m,S.A4,prior);
+      if(ra.ok&&rb.ok) steadyDc=Math.abs(1200*Math.log2(ra.F/rb.F));
+    }
+  }
+  let sustained=true;
+  if(!high){ const late=frames.filter(f=>f.t>=tcap*0.6); sustained=late.length===0||late.some(f=>f.rms>SEQ.thr*0.8||f.hp>SEQ.thrHp*0.8); }
+  const others={}; for(const k of Object.keys(S.meas)) if(+k!==m) others[k]=S.meas[k];
+  const near=Object.keys(others).filter(k=>Math.abs(k-m)<=6).length;
+  const cvET={freq:Float64Array.from({length:109},(_,i)=>i>=21?etF(i,S.A4):0),Bf:makeModel(others)};
+  const bad=checkMeasure(m,r,P,sr/N,S.A4,{B:makeModel(others)(m),f:near>=3?2.5:6},cvET,{steadyDc,sustained});
+  return bad?{ok:false,msg:bad,cand:r}:r;
 }
-async function startSeq(){
+const hideAccept=()=>{SEQ.pend=null; SEQ.accept=false; $('sAccept').hidden=true;};
+const cap=t=>t?t[0].toUpperCase()+t.slice(1)+(/[.!]$/.test(t)?'':'.'):'';
+function say(t,bad){ $('sLast').textContent=t; $('sLast').className='status'+(bad?' bad':''); }
+// Measure one key, check the reading, and only count it if it passes. Returns 'ok', 'skip', 'failed' or 'cancel'.
+async function takeKey(m,maxTries){
+  let tries=0;
+  while(true){
+    const r=await measureKey(m);
+    if(r==='cancel') return 'cancel';
+    if(r==='skip'){ hideAccept(); say('Skipped '+midiName(m)+'.'); return 'skip'; }
+    if(r==='accept'&&SEQ.pend&&SEQ.pend.m===m){
+      const c=SEQ.pend.r; hideAccept(); record(m,c); persist();
+      say(midiName(m)+': kept your reading, '+c.F.toFixed(2)+' Hz, '+fmtC(1200*Math.log2(c.F/etF(m,S.A4)))+' ¢'); return 'ok';
+    }
+    if(r&&r.ok){
+      hideAccept(); record(m,r); persist();
+      say(midiName(m)+': '+r.F.toFixed(2)+' Hz, '+fmtC(1200*Math.log2(r.F/etF(m,S.A4)))+' ¢, B '+r.B.toExponential(1)); return 'ok';
+    }
+    if(r&&r.cand&&!r.cand.noB){ SEQ.pend={m,r:r.cand}; $('sAccept').hidden=false; } else hideAccept();
+    tries++;
+    if(tries>=maxTries){ hideAccept(); say('Not counted: '+midiName(m)+'. '+cap(r&&r.msg),true); return 'failed'; }
+    say('Not counted. '+(r&&r.msg?cap(r.msg):'The reading was unclear.')+' Play '+midiName(m)+' again.',true);
+  }
+}
+async function startSeq(redo){
   if(SEQ.running||busy) return;
   leaveDemo();
-  SEQ.running=true; SEQ.cancel=false; SEQ.skip=false;
-  SEQ.list=seqKeys(); SEQ.i=0; $('sIdleMsg').textContent=''; $('sIdleMsg').className='status';
+  const full=!Array.isArray(redo);
+  SEQ.running=true; SEQ.cancel=false; SEQ.skip=false; hideAccept();
+  SEQ.list=full?seqKeys():redo; SEQ.i=0; $('sIdleMsg').textContent=''; $('sIdleMsg').className='status';
+  const skipped=[], doubtful=[];
   let completed=false;
   try{
     $('sIdleMsg').textContent='Opening microphone…';
-    await openMic();
-    seqUI(true); setPrompt('Stay quiet for a moment…'); $('sLast').textContent=''; $('sLast').className='status';
+    await openMic(); $('sIdleMsg').textContent='';
+    seqUI(true); setPrompt('Stay quiet for a moment…'); say('');
     await sleep(400);
-    let amb=0; for(let k=0;k<6;k++){await sleep(100); amb+=curRms();}
-    SEQ.thr=Math.max(0.006,amb/6*4);
+    let amb=0, ambHp=0; for(let k=0;k<6;k++){await sleep(100); const l=curLvl(); amb+=l.raw; ambHp+=l.hp;}
+    SEQ.thr=Math.max(0.006,amb/6*4); SEQ.thrHp=Math.max(0.0012,ambHp/6*4);
     for(SEQ.i=0;SEQ.i<SEQ.list.length;SEQ.i++){
       const m=SEQ.list[SEQ.i]; seqShow();
-      let tries=0;
-      while(true){
-        const r=await measureKey(m);
-        if(r==='cancel') break;
-        if(r==='skip'){ $('sLast').textContent='Skipped '+midiName(m)+'.'; $('sLast').className='status'; break; }
-        if(r.ok){
-          record(m,r); persist();
-          $('sLast').textContent=midiName(m)+': '+r.F.toFixed(2)+' Hz, '+fmtC(1200*Math.log2(r.F/etF(m,S.A4)))+' ¢, B '+r.B.toExponential(1);
-          $('sLast').className='status'; break;
-        }
-        tries++;
-        if(tries>=2){ $('sLast').textContent='Skipped '+midiName(m)+': '+r.msg+'.'; $('sLast').className='status bad'; break; }
-        $('sLast').textContent='Could not read '+midiName(m)+': '+r.msg+'. Play it again.'; $('sLast').className='status bad';
-      }
-      if(SEQ.cancel) break;
+      const res=await takeKey(m,3);
+      if(res==='cancel') break;
+      if(res!=='ok'&&!S.meas[m]) skipped.push(m);
     }
     completed=!SEQ.cancel;
+    // Second look: a key whose stiffness sits far from its neighbours is measured again.
+    if(completed){
+      const flagged=outlierKeys(S.meas,SEQ.list);
+      for(const m of flagged){
+        const old=S.meas[m]; delete S.meas[m]; SEQ.list.push(m); SEQ.i=SEQ.list.length-1; seqShow();
+        say('Checking '+midiName(m)+' again. The first reading looked unusual.');
+        const res=await takeKey(m,2);
+        if(res==='cancel'){ S.meas[m]=old; completed=false; break; }
+        if(res!=='ok'){ S.meas[m]=old; doubtful.push(m); }
+      }
+    }
   }catch(e){
     $('sIdleMsg').textContent=micMsg(e); $('sIdleMsg').className='status bad';
   }finally{
-    closeMic(); SEQ.running=false; seqUI(false); $('sLevel').style.width='0';
+    hideAccept(); closeMic(); SEQ.running=false; seqUI(false); $('sLevel').style.width='0';
     persist(); recalc(); renderList();
   }
+  if(full) SEQ.skipped=skipped; else SEQ.skipped=SEQ.skipped.filter(k=>skipped.indexOf(k)>=0);
+  $('sRedo').hidden=!(SEQ.skipped&&SEQ.skipped.length);
+  const n=Object.keys(S.meas).length, names=a=>a.map(midiName).join(', ');
   if(completed){
-    const n=Object.keys(S.meas).length;
-    $('sIdleMsg').textContent='Measured '+n+' keys. Your tuning curve is ready.';
-    setTab('tune'); toggleTune();
+    let msg='Measured '+n+' keys.';
+    if(SEQ.skipped.length) msg+=' Not counted: '+names(SEQ.skipped)+'.';
+    if(doubtful.length) msg+=' Worth checking again: '+names(doubtful)+'.';
+    $('sIdleMsg').textContent=msg+(full?' Your tuning curve is ready.':'');
+    if(full&&!SEQ.skipped.length){ setTab('tune'); toggleTune(); }
+    else if(full){ $('sIdleMsg').textContent+=' Use the button to measure the missed keys, or open Tune to start.'; }
   }else if(!$('sIdleMsg').textContent){
-    $('sIdleMsg').textContent='Stopped. '+Object.keys(S.meas).length+' keys measured so far.';
+    $('sIdleMsg').textContent='Stopped. '+n+' keys measured so far.';
   }
 }
 async function demoSeq(){
@@ -1027,15 +1148,16 @@ function showKey(m){
   TD.shown=m; hist=[]; setNeedle(null); renderTune();
 }
 function tuneProcess(sl,sr){
-  let s=0; for(let i=0;i<sl.length;i++) s+=sl[i]*sl[i];
-  const rms=Math.sqrt(s/sl.length), now=performance.now();
-  if(rms<0.003){ if(now-TD.seen>1500){ if(hist.length){hist=[]; setNeedle(null);} $('tHint').textContent=shownKey()!=null?'Play '+midiName(shownKey())+' or another key.':'Play any key.'; } return; }
+  const lv=levels(sl,0), now=performance.now();
+  if(lv.raw<0.003&&lv.hp<0.0008){ if(now-TD.seen>1500){ if(hist.length){hist=[]; setNeedle(null);} $('tHint').textContent=shownKey()!=null?'Play '+midiName(shownKey())+' or another key.':'Play any key.'; } return; }
   TD.seen=now;
   const p=powerSpectrum(sl,32768), bh=sr/32768;
   let m=S.lock;
   if(m==null){
     const d=detectKey(p,bh,CURVE);
     if(!d){ $('tHint').textContent='Sound heard, but no clear key. Mute the other strings.'; return; }
+    // A ringing low key shares partials with the keys an octave or more above it, so hold on to the lower key unless the new one is clearly better.
+    if(TD.shown!=null&&d.m!==TD.shown&&[12,19,24,28,31,34,36].indexOf(d.m-TD.shown)>=0&&d.sc[TD.shown]>d.score-25) d.m=TD.shown;
     if(d.m!==TD.shown){
       if(d.m===TD.pend) TD.cnt++; else {TD.pend=d.m; TD.cnt=1;}
       if(TD.cnt<2) return;
@@ -1125,7 +1247,9 @@ function init(){
   $('temp').addEventListener('change',()=>{S.temp=$('temp').value; persist(); recalc();});
   $('sTime').addEventListener('change',()=>{S.tp=$('sTime').value; persist();});
   $('sSpace').addEventListener('change',()=>{S.sp=$('sSpace').value; persist();});
-  $('sStart').addEventListener('click',startSeq);
+  $('sStart').addEventListener('click',()=>startSeq());
+  $('sRedo').addEventListener('click',()=>startSeq(SEQ.skipped.slice()));
+  $('sAccept').addEventListener('click',()=>{SEQ.accept=true;});
   $('sDemo').addEventListener('click',demoSeq);
   $('sSkip').addEventListener('click',()=>{SEQ.skip=true;});
   $('sStop').addEventListener('click',()=>{SEQ.cancel=true;});
