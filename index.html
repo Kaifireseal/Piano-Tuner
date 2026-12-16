@@ -106,6 +106,7 @@ svg{display:block;width:100%;height:auto}
 .kb .b.done{fill:var(--accent);fill-opacity:.6}
 .kb .ok{fill:var(--good)!important;fill-opacity:.6}
 .kb .cur{fill:var(--accent)!important;fill-opacity:1}
+.kb.run rect{cursor:pointer}
 #strobe{width:100%;height:150px;display:block;border-radius:8px;border:1px solid var(--line);background:var(--bg)}
 .dev{fill:var(--accent)}
 @media (prefers-reduced-motion:reduce){#needle{transition:none}}
@@ -147,7 +148,8 @@ svg{display:block;width:100%;height:auto}
         <div class="level" aria-hidden="true"><span id="sLevel"></span></div>
         <div class="bar" aria-hidden="true"><span id="sBar"></span></div>
         <p id="sLast" class="status"></p>
-        <div class="row"><button id="sSkip">Skip this key</button><button id="sAccept" hidden>Use this reading anyway</button><button id="sStop">Stop</button></div>
+        <p class="muted" style="font-size:13px">To go back to a key, press Back or tap it on the keyboard below. After you redo it, you carry on where you left off.</p>
+        <div class="row"><button id="sBack">Back</button><button id="sSkip">Skip this key</button><button id="sAccept" hidden>Use this reading anyway</button><button id="sStop">Stop</button></div>
       </div>
       <div id="kbM" class="kb" aria-label="Keyboard showing which keys are measured"></div>
       <p id="mCount" class="muted" style="font-size:13px"></p>
@@ -610,7 +612,7 @@ const fmtC=c=>(c<0?'−':'+')+Math.abs(c).toFixed(1);
 const S={A4:440,style:'balanced',temp:'equal',meas:{},m:69,ih:null,lock:null,sp:'all',tp:'3',demo:false,_real:null};
 let CURVE=null, LAST=null, ac=null, stream=null, analyser=null, busy=false;
 const TB=new Float32Array(32768);
-const SEQ={running:false,cancel:false,skip:false,accept:false,pend:null,skipped:[],thr:0.01,thrHp:0.002,list:[],i:0};
+const SEQ={running:false,cancel:false,skip:false,accept:false,goto:null,pend:null,skipped:[],thr:0.01,thrHp:0.002,list:[],i:0};
 const TD={pend:null,cnt:0,shown:null,seen:0,ok:{}};
 let tuneTimer=null, hist=[], toneUntil=0, demoTimer=null;
 
@@ -908,6 +910,7 @@ function seqKeys(){
   return ks;
 }
 function seqUI(running){
+  $('kbM').classList.toggle('run',running);
   $('seqIdle').hidden=running; $('seqRun').hidden=!running;
   document.querySelectorAll('.tabs button').forEach(b=>{b.disabled=running&&b.dataset.tab!=='measure';});
 }
@@ -940,6 +943,7 @@ async function measureKey(m){
     if(SEQ.cancel) return 'cancel';
     if(SEQ.skip){SEQ.skip=false; return 'skip';}
     if(SEQ.accept){SEQ.accept=false; return 'accept';}
+    if(SEQ.goto!=null) return 'goto';
     await sleep(90); if(!analyser) return 'cancel';
     const r=curLvl(); lvl(lvlShow(r));
     if(isQuiet(r)){ if(!quiet) quiet=performance.now(); if(performance.now()-quiet>300) break; } else quiet=0;
@@ -950,6 +954,7 @@ async function measureKey(m){
     if(SEQ.cancel) return 'cancel';
     if(SEQ.skip){SEQ.skip=false; return 'skip';}
     if(SEQ.accept){SEQ.accept=false; return 'accept';}
+    if(SEQ.goto!=null) return 'goto';
     await sleep(70); if(!analyser) return 'cancel';
     const r=curLvl(); lvl(lvlShow(r));
     if(isLoud(r)) break;
@@ -999,6 +1004,7 @@ async function takeKey(m,maxTries){
   while(true){
     const r=await measureKey(m);
     if(r==='cancel') return 'cancel';
+    if(r==='goto'){ hideAccept(); return 'goto'; }
     if(r==='skip'){ hideAccept(); say('Skipped '+midiName(m)+'.'); return 'skip'; }
     if(r==='accept'&&SEQ.pend&&SEQ.pend.m===m){
       const c=SEQ.pend.r; hideAccept(); record(m,c); persist();
@@ -1020,7 +1026,7 @@ async function startSeq(redo){
   const full=!Array.isArray(redo);
   SEQ.running=true; SEQ.cancel=false; SEQ.skip=false; hideAccept();
   SEQ.list=full?seqKeys():redo; SEQ.i=0; $('sIdleMsg').textContent=''; $('sIdleMsg').className='status';
-  const skipped=[], doubtful=[];
+  const doubtful=[], visited=new Set(), okSet=new Set();
   let completed=false;
   try{
     $('sIdleMsg').textContent='Opening microphone…';
@@ -1029,12 +1035,21 @@ async function startSeq(redo){
     await sleep(400);
     let amb=0, ambHp=0; for(let k=0;k<6;k++){await sleep(100); const l=curLvl(); amb+=l.raw; ambHp+=l.hp;}
     SEQ.thr=Math.max(0.006,amb/6*4); SEQ.thrHp=Math.max(0.0012,ambHp/6*4);
+    let furthest=0, detour=false;
     for(SEQ.i=0;SEQ.i<SEQ.list.length;SEQ.i++){
-      const m=SEQ.list[SEQ.i]; seqShow();
+      if(!detour) furthest=Math.max(furthest,SEQ.i);
+      const m=SEQ.list[SEQ.i]; seqShow(); visited.add(m);
       const res=await takeKey(m,3);
-      if(res==='cancel') break;
-      if(res!=='ok'&&!S.meas[m]) skipped.push(m);
+      if(res==='cancel'){ visited.delete(m); break; }
+      if(res==='goto'){
+        const t=Math.max(0,Math.min(SEQ.list.length-1,SEQ.goto)); SEQ.goto=null;
+        if(t>SEQ.i&&!detour) for(let j=SEQ.i+1;j<t;j++) visited.add(SEQ.list[j]);
+        detour=t<furthest; SEQ.i=t-1; continue;
+      }
+      if(res==='ok') okSet.add(m); else okSet.delete(m);
+      if(detour){ detour=false; SEQ.i=furthest-1; }
     }
+    SEQ.goto=null;
     completed=!SEQ.cancel;
     // Second look: a key whose stiffness sits far from its neighbours is measured again.
     if(completed){
@@ -1042,7 +1057,7 @@ async function startSeq(redo){
       for(const m of flagged){
         const old=S.meas[m]; delete S.meas[m]; SEQ.list.push(m); SEQ.i=SEQ.list.length-1; seqShow();
         say('Checking '+midiName(m)+' again. The first reading looked unusual.');
-        const res=await takeKey(m,2);
+        const res=await takeKey(m,2); SEQ.goto=null;
         if(res==='cancel'){ S.meas[m]=old; completed=false; break; }
         if(res!=='ok'){ S.meas[m]=old; doubtful.push(m); }
       }
@@ -1053,7 +1068,8 @@ async function startSeq(redo){
     hideAccept(); closeMic(); SEQ.running=false; seqUI(false); $('sLevel').style.width='0';
     persist(); recalc(); renderList();
   }
-  if(full) SEQ.skipped=skipped; else SEQ.skipped=SEQ.skipped.filter(k=>skipped.indexOf(k)>=0);
+  const missed=[...visited].filter(k=>!okSet.has(k)&&!S.meas[k]).sort((a,b)=>a-b);
+  if(full) SEQ.skipped=missed; else SEQ.skipped=SEQ.skipped.filter(k=>missed.indexOf(k)>=0);
   $('sRedo').hidden=!(SEQ.skipped&&SEQ.skipped.length);
   const n=Object.keys(S.meas).length, names=a=>a.map(midiName).join(', ');
   if(completed){
@@ -1252,6 +1268,8 @@ function init(){
   $('sAccept').addEventListener('click',()=>{SEQ.accept=true;});
   $('sDemo').addEventListener('click',demoSeq);
   $('sSkip').addEventListener('click',()=>{SEQ.skip=true;});
+  $('sBack').addEventListener('click',()=>{if(SEQ.running&&SEQ.i>0) SEQ.goto=SEQ.i-1;});
+  $('kbM').addEventListener('click',e=>{const r=e.target.closest('rect'); if(!r||!SEQ.running) return; const i=SEQ.list.indexOf(+r.dataset.m); if(i>=0&&i!==SEQ.i) SEQ.goto=i;});
   $('sStop').addEventListener('click',()=>{SEQ.cancel=true;});
   const step=d=>{S.m=Math.max(21,Math.min(108,S.m+d)); $('mSel').value=String(S.m); persist();};
   $('mPrev').addEventListener('click',()=>step(-1)); $('mNext').addEventListener('click',()=>step(1));
